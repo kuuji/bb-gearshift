@@ -8,6 +8,8 @@ All notable changes to Gearshift are recorded here. The format follows
 
 ### Added
 
+- Opt-in subscription pace routing for sub-agents. Set default and per-role provider preferences in Teams or through `bb gearshift policy`. Preview a role with `bb gearshift explain --role <role> --thread <id>` and see pace decisions in Recent runs.
+
 - `bb gearshift calibrate [--days N] [--min-samples N] [--json] [--apply]`: trace-driven, downshift-only calibration. Per provider and scored tier, it finds the cheapest gear that kept good outcomes in your history (a turn is bad when the message was re-sent or a heavier model was hand-picked right after it) and proposes it for that tier, with a `replay --set` line to check it; `--apply` saves it. It never proposes a heavier model or effort, keeps large and x-large at medium effort or more, and reports tiers whose gear looks too small instead of changing them. Each run is logged to a new `calibrations` table. Idea adapted from OpenJarvis's TraceDrivenPolicy (Apache-2.0).
 
 ### Changed

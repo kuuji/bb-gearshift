@@ -91,9 +91,23 @@ The agent calls `gearshift_spawn` with a `role`, a `prompt` and an optional `tit
 1. **Checks.** Gearshift must be on for the thread. The caller must not itself be a sub-agent (no grandchildren). The parent may have at most 6 open sub-agents, and at most 20 are open overall.
 2. **Picks the tier.** It takes the tier of the parent's newest medium-or-larger decision, or medium if there is none.
 3. **Checks the role.** The role must exist, and it must be in that tier's team or in the signal roles stored with that decision. Otherwise the tool returns an error that lists the allowed roles.
-4. **Resolves the gear.** It reads the role's gear for the parent's provider (falling back to `"*"`), uses `effortMediumUp` from the medium tier up, and resolves the model against the target provider's list. A role with a provider override loads that provider's list. If nothing matches, the spawn fails.
+4. **Resolves the gear.** It reads the role's gear for the parent's provider (falling back to `"*"`) and uses `effortMediumUp` from the medium tier up. When pace is enabled with a preference list, it resolves each candidate's own role gear and catalog in the reused environment, then compares host usage for the usable candidates. If pace falls back to the original route, the original target provider's catalog resolves the model. If nothing matches, the spawn fails.
 5. **Creates the thread.** It calls bb's `threads.spawn` with the parent as `parentThreadId`, the parent's environment reused, the role's provider, model, effort and service tier, and your prompt.
-6. **Records the run.** A row in the `runs` table holds the parent and child ids, role, tier, provider, model, effort and budget. The tool answers with the child's thread id, its gear and its budget.
+6. **Records the run.** A row in the `runs` table holds the parent and child IDs, role, tier, provider, model, effort and budget. Pace decisions include the reason and available per-window deltas. The tool and CLI report the child's thread ID, gear and budget, plus the pace reason when present.
+
+### How Gearshift reads subscription pace
+
+At spawn time, Gearshift reads usage snapshots from BB's provider usage RPCs for the reused
+environment's host. The lookup is bounded and requests `refresh: false`. Gearshift calculates
+elapsed time for five-hour and weekly windows from their reset time and fixed duration, using
+the snapshot's observation time. Expired windows, missing resets, unsupported window kinds and
+stale snapshots give unknown pace. The lead's message-dispatch hook does not wait for usage data.
+
+For paced roles, the team note shows the budget and says the provider is chosen at spawn.
+Usable candidates are ranked by their [configured preferences and pace](routing-policy.md#route-sub-agents-by-subscription-pace).
+A missing or invalid host snapshot restores the original route. If the snapshots are intact and
+pace is entirely unknown or all candidates are over pace, the first usable preference gets the
+run. `bb gearshift explain --role <role> --thread <id>` previews the same provider and gear.
 
 ### How the gear is pinned
 
@@ -124,6 +138,7 @@ A budget of 0 never triggers. A child that is given another turn after it is `do
 
 - The **`runs`** table, one row per sub-agent: ids, role, tier, provider, model, effort, budget, spend, status (`running`, `nudged`, `done`, `stopped` or `failed`), an over-budget flag, and start and end times. Open runs are kept; finished ones are deleted with the rest of the history after the retention window.
 - The signal roles of each **decision**, so a later spawn can be checked against the message that earned them.
+- The nullable **`runs.pace_decision`** field stores provider IDs, window kinds and deltas, and a reason, without account identifiers.
 
 Prompts, outputs and report text are not stored. The analytics Sub-agents card reads `runs` and the token usage of the lead threads.
 

@@ -43,6 +43,12 @@ export function setAt<T>(root: T, path: Path, value: Json): T {
 /** Immutable delete; empty parent objects left behind are pruned (but never the root). */
 export function delAt<T>(root: T, path: Path): T {
   if (path.length === 0) return root;
+  if (path.length === 3 && path[0] === "subagentPace" && path[1] === "roles") {
+    const roles = getAt(root, ["subagentPace", "roles"]);
+    if (!isObject(roles)) return root;
+    const { [String(path[2])]: _removed, ...remaining } = roles;
+    return setAt(root, ["subagentPace", "roles"], remaining);
+  }
   const [head, ...rest] = path as [string | number, ...Array<string | number>];
   if (typeof head === "number") {
     if (!Array.isArray(root)) return root;

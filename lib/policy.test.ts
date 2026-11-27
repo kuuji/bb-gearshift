@@ -1,8 +1,61 @@
 import { describe, expect, it } from "vitest";
 import { TIERED_GEARS } from "./fixtures";
 import { DEFAULT_POLICY, TIERS, unsafeRegexReason, compilePolicy, diffOverrides, ladderFor, mergePolicy, removeOverridePath, resolvePolicy, validatePolicy, type Policy } from "./policy";
+import { MAX_PACE_PROVIDERS } from "./pace";
 
 const merge = (o: Record<string, unknown>) => mergePolicy(DEFAULT_POLICY, o);
+
+describe("sub-agent pace policy", () => {
+  it("supplies disabled, generic defaults for saved policies and accepts enabled without preferences", () => {
+    const defaults = {
+      enabled: false, providers: [], roles: {}, overPaceMargin: 5, underPaceMargin: 5, maxSnapshotAgeMinutes: 15,
+    };
+    expect(merge({ routing: { holdAboveTokens: 1 } }).subagentPace).toEqual(defaults);
+    const enabled = resolvePolicy({ subagentPace: { enabled: true } });
+    expect(enabled.errors).toEqual([]);
+    expect(enabled.effective.subagentPace).toEqual({ ...defaults, enabled: true });
+  });
+
+  it("replaces ordered arrays and round-trips role additions and removals", () => {
+    const defaults = merge({ subagentPace: {
+      providers: ["codex", "claude-code"],
+      roles: { qa: ["claude-code"], review: ["claude-code", "codex"] },
+    } });
+    const effective = mergePolicy(defaults, { subagentPace: {
+      providers: ["claude-code"],
+      roles: { qa: null, review: ["codex"], research: ["claude-code"] },
+    } });
+    expect(effective.subagentPace.providers).toEqual(["claude-code"]);
+    expect(effective.subagentPace.roles).toEqual({ review: ["codex"], research: ["claude-code"] });
+    expect(mergePolicy(defaults, diffOverrides(defaults, effective))).toEqual(effective);
+  });
+
+  it("reports unknown and unsafe role IDs, including reserved object keys", () => {
+    const roles = { ["__proto__"]: ["codex"], constructor: ["codex"], "bad.role": ["codex"], ghost: ["codex"] };
+    expect(validatePolicy(merge({ subagentPace: { roles } }))).toEqual(expect.arrayContaining(
+      Object.keys(roles).map((role) => expect.objectContaining({ path: `subagentPace.roles.${role}` })),
+    ));
+  });
+
+  it("bounds both ordered lists at 16 providers", () => {
+    const providers = Array.from({ length: MAX_PACE_PROVIDERS }, (_, index) => `provider-${index}`);
+    expect(validatePolicy(merge({ subagentPace: { providers, roles: { review: providers } } }))).toEqual([]);
+    const tooMany = [...providers, "extra"];
+    expect(validatePolicy(merge({ subagentPace: { providers: tooMany, roles: { review: tooMany } } })).map((error) => error.path))
+      .toEqual(["subagentPace.providers", "subagentPace.roles.review"]);
+  });
+
+  it("reports invalid numeric fields and duplicate or invalid providers at their paths", () => {
+    const errors = validatePolicy(merge({ subagentPace: {
+      overPaceMargin: Infinity, underPaceMargin: -0.5, maxSnapshotAgeMinutes: 1441,
+      providers: ["codex", "codex"], roles: { qa: ["*"] },
+    } }));
+    expect(errors.map((error) => error.path)).toEqual(expect.arrayContaining([
+      "subagentPace.overPaceMargin", "subagentPace.underPaceMargin", "subagentPace.maxSnapshotAgeMinutes",
+      "subagentPace.providers[1]", "subagentPace.roles.qa[0]",
+    ]));
+  });
+});
 
 describe("DEFAULT_POLICY", () => {
   it("is valid and compiles", () => {

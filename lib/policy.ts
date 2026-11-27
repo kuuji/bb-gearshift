@@ -1,6 +1,7 @@
 // The routing policy: one document that drives scoring, gears, prices and routing switches.
 // Defaults ship in code; a user's policy is only their overrides, merged on top (docs/DESIGN.md "Policy").
 import { z } from "zod";
+import { MAX_PACE_PROVIDERS, MAX_PACE_SNAPSHOT_AGE_MINUTES } from "./pace";
 
 export const TIERS = ["trivial", "small", "medium", "large", "xlarge"] as const;
 export type Tier = (typeof TIERS)[number];
@@ -28,6 +29,19 @@ export interface RoleSpec {
   budget: Record<Tier, number>;
 }
 export interface TeamSpec { summary: string; roles: string[] }
+
+export interface SubagentPacePolicy {
+  enabled: boolean;
+  providers: string[];
+  roles: Record<string, string[]>;
+  overPaceMargin: number;
+  underPaceMargin: number;
+  maxSnapshotAgeMinutes: number;
+}
+
+export function isPolicyRoleId(id: string): boolean {
+  return /^[a-z][a-z0-9_-]*$/.test(id) && !Object.hasOwn(Object.prototype, id);
+}
 
 export interface Price {
   input: number; // USD per million tokens
@@ -63,6 +77,7 @@ export interface Policy {
   };
   teams: Record<Tier, TeamSpec>;
   roles: Record<string, RoleSpec>;
+  subagentPace: SubagentPacePolicy;
   /** Scoring class id -> roles that join the tier's team when that class contributed to the score. */
   signalRoles: Record<string, string[]>;
   scoring: {
@@ -93,6 +108,13 @@ const priceSchema = z.object({ ...priceRates, longContext: z.object({ aboveToken
 const patterns = z.array(z.string());
 function teamSchema() { return z.object({ summary: z.string(), roles: z.array(z.string().min(1)) }); }
 const band = z.object({ min: nonNeg, max: nonNeg });
+const providerPreferences = z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/, "Use a provider ID with 2–64 lowercase letters, digits, or hyphens, starting with a letter or digit")).max(MAX_PACE_PROVIDERS).superRefine((providers, ctx) => {
+  const seen = new Set<string>();
+  providers.forEach((provider, index) => {
+    if (seen.has(provider)) ctx.addIssue({ code: "custom", path: [index], message: `Duplicate provider "${provider}"` });
+    seen.add(provider);
+  });
+});
 
 export const policySchema: z.ZodType<Policy> = z.object({
   version: z.literal(1),
@@ -104,6 +126,14 @@ export const policySchema: z.ZodType<Policy> = z.object({
   routing: z.object({ defaultOn: z.boolean(), respectManualPicks: z.boolean(), routeAgentMessages: z.boolean(), holdAboveTokens: nonNeg, routeNotes: z.boolean(), holdEffortFollowsMessage: z.boolean(), downshiftBias: z.boolean() }),
   teams: z.object({ trivial: teamSchema(), small: teamSchema(), medium: teamSchema(), large: teamSchema(), xlarge: teamSchema() }),
   roles: z.record(z.string(), z.object({ gears: z.record(z.string(), roleGearSchema), budget: budgetSchema })),
+  subagentPace: z.object({
+    enabled: z.boolean(),
+    providers: providerPreferences,
+    roles: z.record(z.string(), providerPreferences),
+    overPaceMargin: score,
+    underPaceMargin: score,
+    maxSnapshotAgeMinutes: z.number().int().min(1).max(MAX_PACE_SNAPSHOT_AGE_MINUTES),
+  }),
   signalRoles: z.record(z.string(), z.array(z.string().min(1))),
   scoring: z.object({
     trivial: z.object({ maxChars: nonNeg, patterns, leading: patterns }),
@@ -310,6 +340,14 @@ export const DEFAULT_POLICY: Policy = {
   },
   "teams": DEFAULT_TEAMS,
   "roles": DEFAULT_ROLES,
+  "subagentPace": {
+    "enabled": false,
+    "providers": [],
+    "roles": {},
+    "overPaceMargin": 5,
+    "underPaceMargin": 5,
+    "maxSnapshotAgeMinutes": 15
+  },
   "signalRoles": { "research": ["research"], "investigation": ["explore"], "breadth": ["explore"] },
   "scoring": {
     "trivial": {
@@ -453,13 +491,18 @@ function sortKeys(v: unknown): unknown {
   return v;
 }
 
-const NULLABLE = new Set(["prices", "serviceTierMultipliers", "gears", "roles", "signalRoles"]);
+const NULLABLE = new Set(["prices", "serviceTierMultipliers", "gears", "roles", "signalRoles", "subagentPace.roles"]);
 const ROLE_GEARS = /^roles\.[^.]+\.gears$/;
 
 function deepMerge(base: unknown, over: unknown, path: string): unknown {
   if (over === undefined) return clone(base);
   if (path === "scoring.classes") return mergeClasses(base, over);
   if (!isObj(base) || !isObj(over)) return clone(over);
+  if (path === "subagentPace.roles") {
+    const roles = { ...base, ...over };
+    for (const [name, list] of Object.entries(roles)) if (list === null) delete roles[name];
+    return clone(roles);
+  }
   const out: Record<string, unknown> = {};
   for (const k of Object.keys(base)) out[k] = clone(base[k]);
   for (const k of Object.keys(over)) {
@@ -578,6 +621,12 @@ const BUILTIN_SIGNAL_IDS = ["question", "unmatched", "components", "files", "len
 
 export function validatePolicy(policy: unknown): PolicyError[] {
   const errors: PolicyError[] = [];
+  // Check raw keys because object schemas can drop reserved names while parsing records.
+  if (isObj(policy) && isObj(policy.subagentPace) && isObj(policy.subagentPace.roles)) {
+    for (const role of Object.keys(policy.subagentPace.roles)) {
+      if (!isPolicyRoleId(role)) errors.push({ path: `subagentPace.roles.${role}`, message: `Invalid role ID "${role}"` });
+    }
+  }
   const parsed = policySchema.safeParse(policy);
   if (!parsed.success) {
     for (const issue of parsed.error.issues) errors.push({ path: formatPath(issue.path, policy), message: issue.message });
@@ -614,6 +663,11 @@ export function validatePolicy(policy: unknown): PolicyError[] {
   for (const [name, r] of Object.entries(p.roles)) {
     if (!/^[a-z][a-z0-9_-]*$/.test(name)) errors.push({ path: `roles.${name}`, message: "Role names are lowercase letters, digits, - or _" });
     if (Object.keys(r.gears).length === 0) errors.push({ path: `roles.${name}.gears`, message: "A role needs at least a \"*\" gear" });
+  }
+  for (const role of Object.keys(p.subagentPace.roles)) {
+    if (isPolicyRoleId(role) && !Object.hasOwn(p.roles, role)) {
+      errors.push({ path: `subagentPace.roles.${role}`, message: `Unknown role "${role}"` });
+    }
   }
   return errors;
 }

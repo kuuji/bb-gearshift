@@ -6,6 +6,7 @@ import { bounded } from "./lib/bounded";
 import { DECISIONS_CHANGED } from "./lib/channels";
 import { rpcContract, type PolicyStateDto, type PreviewDto, type ProvidersDto, type ThreadStateDto } from "./lib/contract";
 import { resolveGear, sizeClass, toCatalog, type CatalogModel, type Gear } from "./lib/gears";
+import { describePace, selectPace, type PaceDecision } from "./lib/pace";
 import { DEFAULT_POLICY, compilePolicy, diffOverrides, ladderFor, mergePolicy, removeOverridePath, resolvePolicy, type CompiledPolicy, type Policy, type PolicyError, type PolicyOverrides } from "./lib/policy";
 import { applyPolicyEdit, POLICY_PATHS, type PolicyEdit } from "./lib/policy-edit";
 import { applyReplaySets, formatReplay, parseReplaySet, replayDecisions, type ReplaySet } from "./lib/replay";
@@ -13,9 +14,10 @@ import { calibrate, formatCalibration, MIN_SAMPLES } from "./lib/calibrate";
 import { buildReview, formatReview, reviewThreadIds, withTitles } from "./lib/review";
 import { policyRev } from "./lib/policy-rev";
 import { costUsd, priceFor, tierMultiplier, type Usage } from "./lib/pricing";
+import { createUsageReader } from "./lib/provider-usage";
 import { decide, type Decision } from "./lib/router";
 import { fingerprint, Store, type DecisionRow, type NewDecision } from "./lib/store";
-import { NOTE_PREFIX, teamRoles, formatBudget, formatRouteNote, gearLabel, guardAction, noteWorthy, providersFor, signalRolesFor, resolveRole, roleTarget, spendTokens } from "./lib/team";
+import { NOTE_PREFIX, teamRoles, formatBudget, formatRouteNote, gearForRole, gearLabel, guardAction, noteWorthy, paceProviders, paceTarget, providersFor, signalRolesFor, roleTarget, spendTokens } from "./lib/team";
 import { TIERS, type Tier } from "./lib/policy";
 
 export { rpcContract };
@@ -307,9 +309,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- teams: route note, spawn, budget guard ------------------------------
   // Spawns in flight: the child's first dispatch can reach the hook before spawn() returns and the run row exists.
-  const pendingSpawns: Array<{ parentThreadId: string; model: string; at: number }> = [];
-  const isPendingSpawn = (parentThreadId: string | null | undefined, model: string | null | undefined) =>
-    !!parentThreadId && pendingSpawns.some((p) => p.parentThreadId === parentThreadId && p.model === model && Date.now() - p.at < 60_000);
+  const pendingSpawns: Array<{ parentThreadId: string; providerId: string; model: string; at: number }> = [];
+  const isPendingSpawn = (parentThreadId: string | null | undefined, providerId: string, model: string | null | undefined) =>
+    !!parentThreadId && pendingSpawns.some((p) => p.parentThreadId === parentThreadId && p.providerId === providerId && p.model === model && Date.now() - p.at < 60_000);
   const failStale = () => { try { store.failStale(Date.now() - STALE_RUN_MS); } catch (e) { bb.log.warn(`stale run sweep failed: ${String(e)}`); } };
   failStale();
   const staleTimer = setInterval(failStale, 3_600_000);
@@ -319,7 +321,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Sub-agents never get the spawn tool, and nothing is offered while Gearshift is off for the thread.
   bb.agents.configure((c) => {
-    const child = !!store.runForChild(c.thread.id) || (!!c.thread.parentThreadId && isPendingSpawn(c.thread.parentThreadId, c.provider.model));
+    const child = !!store.runForChild(c.thread.id) || isPendingSpawn(c.thread.parentThreadId, c.provider.id, c.provider.model);
     const on = cfg.enabled && threadOn(c.thread.id);
     return { tools: !child && on ? ["gearshift_spawn"] : [], skills: ["gearshift"] };
   });
@@ -342,45 +344,90 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (e) { bb.log.warn(`route note failed: ${String(e)}`); return null; }
   }
 
-  interface SpawnResult { ok: true; childThreadId: string; role: string; providerId: string; label: string; effort: string | null; budget: number; tier: Tier }
+  const readUsage = createUsageReader(bb.sdk);
+  interface SpawnResult { ok: true; childThreadId: string; role: string; providerId: string; label: string; effort: string | null; budget: number; tier: Tier; paceDecision: PaceDecision | null }
   const fail = (error: string) => ({ ok: false as const, error });
+  function spawnAccess(parentThreadId: string) {
+    if (!cfg.enabled || !threadOn(parentThreadId)) return fail("Gearshift is off for this thread, so it cannot spawn sub-agents");
+    if (store.runForChild(parentThreadId)) return fail("A sub-agent cannot spawn sub-agents: report back to the thread that spawned you instead");
+    return null;
+  }
+
+  async function planRole(parentThreadId: string, role: string) {
+    const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
+    const { environmentId, projectId } = parent;
+    const tier = (store.lastNoteworthyTier(parentThreadId) as Tier | null) ?? "medium";
+    const policy = compiled.policy;
+    const legacy = roleTarget(policy, role, parent.providerId, tier);
+    const allowed = [...policy.teams[tier].roles, ...store.lastSignalRoles(parentThreadId)];
+    if (legacy && !allowed.includes(role)) return fail(`Role "${role}" is not in this message's team. Roles: ${[...new Set(allowed)].join(", ")}`);
+    if (!legacy) return fail(`Unknown role "${role}". Roles: ${Object.keys(policy.roles).join(", ")}`);
+
+    let fallback: PaceDecision["reason"] | null = null;
+    const order = paceProviders(policy, legacy);
+    if (order.length && environmentId) {
+      const candidates = await Promise.all(order.map(async (providerId) => {
+        const target = paceTarget(policy, legacy, providerId, tier);
+        if (!target) return null;
+        const catalog = await bounded(catalogFor({ providerId, environmentId }), LOOKUP_MS, null);
+        const gear = gearForRole(target, catalog);
+        return gear ? { target, gear } : null;
+      }));
+      const usable = candidates.filter((candidate) => candidate !== null);
+      fallback = "no-candidate";
+      if (usable.length) {
+        const providers = usable.map(({ target }) => target.providerId);
+        const snapshots = await readUsage(environmentId, providers);
+        if (snapshots) {
+          const paceDecision = selectPace(providers.map((providerId) => ({ providerId, snapshot: snapshots.get(providerId)! })), policy.subagentPace, Date.now());
+          const chosen = usable.find(({ target }) => target.providerId === paceDecision.selectedProvider)!;
+          return { ok: true as const, ...chosen, environmentId, projectId, tier, paceDecision };
+        }
+        fallback = "usage-unavailable";
+      }
+    }
+
+    const hostId = (parent as { hostId?: string | null }).hostId ?? null;
+    const catalog = await catalogFor({ providerId: legacy.providerId, ...(legacy.providerId === parent.providerId ? { environmentId } : {}), hostId, projectId });
+    const gear = gearForRole(legacy, catalog);
+    if (!gear) return fail(`No model for role "${role}" on ${legacy.providerId}`);
+    if (!environmentId) return fail("The calling thread has no environment yet");
+    const paceDecision = fallback ? { selectedProvider: legacy.providerId, reason: fallback, candidates: [] } : null;
+    return { ok: true as const, target: legacy, gear, environmentId, projectId, tier, paceDecision };
+  }
+
   async function spawnRole(parentThreadId: string, roleName: string, prompt: string, title?: string): Promise<SpawnResult | { ok: false; error: string }> {
     let pending: (typeof pendingSpawns)[number] | null = null;
     try {
-      if (!cfg.enabled || !threadOn(parentThreadId)) return fail("Gearshift is off for this thread, so it cannot spawn sub-agents");
-      if (store.runForChild(parentThreadId)) return fail("A sub-agent cannot spawn sub-agents: report back to the thread that spawned you instead");
+      const denied = spawnAccess(parentThreadId);
+      if (denied) return denied;
       failStale();
       if (openFor(parentThreadId) >= MAX_RUNS_PER_PARENT) return fail(`Too many open sub-agents for this thread (limit ${MAX_RUNS_PER_PARENT}): wait for one to report back`);
       if (openAll() >= MAX_RUNS_GLOBAL) return fail(`Too many open sub-agents overall (limit ${MAX_RUNS_GLOBAL}): wait for some to finish`);
-      const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
-      const tier = (store.lastNoteworthyTier(parentThreadId) as Tier | null) ?? "medium";
-      const target = roleTarget(compiled.policy, roleName, parent.providerId, tier);
-      const allowed = [...compiled.policy.teams[tier].roles, ...store.lastSignalRoles(parentThreadId)];
-      if (target && !allowed.includes(roleName)) return fail(`Role "${roleName}" is not in this message's team. Roles: ${[...new Set(allowed)].join(", ")}`);
-      if (!target) return fail(`Unknown role "${roleName}". Roles: ${Object.keys(compiled.policy.roles).join(", ")}`);
-      const hostId = (parent as { hostId?: string | null }).hostId ?? null;
-      const catalog = await catalogFor({ providerId: target.providerId, ...(target.providerId === parent.providerId ? { environmentId: parent.environmentId } : {}), hostId, projectId: parent.projectId });
-      const r = catalog ? resolveRole(compiled.policy, roleName, parent.providerId, tier, new Map([[target.providerId, catalog]])) : null;
-      if (!r?.gear) return fail(`No model for role "${roleName}" on ${target.providerId}`);
-      if (!parent.environmentId) return fail("The calling thread has no environment yet");
-      const g = r.gear;
+      const plan = await planRole(parentThreadId, roleName);
+      if (!plan.ok) return plan;
+      const { target, gear: g, tier, paceDecision, environmentId, projectId } = plan;
       // Re-check after the awaits, then reserve the slot (no await in between).
       if (openFor(parentThreadId) >= MAX_RUNS_PER_PARENT || openAll() >= MAX_RUNS_GLOBAL) return fail("Too many open sub-agents: wait for one to report back");
-      pending = { parentThreadId, model: g.model, at: Date.now() };
+      pending = { parentThreadId, providerId: target.providerId, model: g.model, at: Date.now() };
       pendingSpawns.push(pending);
       const child = await bb.sdk.threads.spawn({
-        projectId: parent.projectId, environment: { type: "reuse", environmentId: parent.environmentId }, parentThreadId,
+        projectId, environment: { type: "reuse", environmentId }, parentThreadId,
         providerId: target.providerId, model: g.model, ...(g.effort ? { reasoningLevel: g.effort } : {}), ...(g.serviceTier ? { serviceTier: g.serviceTier } : {}),
         executionInputSources: { providerId: "explicit", model: "explicit", ...(g.effort ? { reasoningLevel: "explicit" as const } : {}), ...(g.serviceTier ? { serviceTier: "explicit" as const } : {}) },
         title: title ?? `${roleName}`, prompt,
       } as never);
-      store.insertRun({ parent_thread_id: parentThreadId, child_thread_id: child.id, role: roleName, tier, provider: target.providerId, model: g.model, model_label: g.label, effort: g.effort, budget: target.budget, started_at: Date.now() });
+      store.insertRun({ parent_thread_id: parentThreadId, child_thread_id: child.id, role: roleName, tier, provider: target.providerId, model: g.model, model_label: g.label, effort: g.effort, budget: target.budget, started_at: Date.now(), pace_decision: paceDecision ? JSON.stringify(paceDecision) : null });
       changed(parentThreadId);
-      return { ok: true, childThreadId: child.id, role: roleName, providerId: target.providerId, label: g.label, effort: g.effort, budget: target.budget, tier };
+      return { ok: true, childThreadId: child.id, role: roleName, providerId: target.providerId, label: g.label, effort: g.effort, budget: target.budget, tier, paceDecision };
     } catch (e) { return fail(e instanceof Error ? e.message : String(e)); }
     finally { if (pending) { const i = pendingSpawns.indexOf(pending); if (i >= 0) pendingSpawns.splice(i, 1); } }
   }
-  const spawnText = (r: SpawnResult) => `Spawned ${r.role} sub-agent: thread ${r.childThreadId} on ${gearLabel({ model: "", label: r.label, effort: r.effort, serviceTier: null }, r.label)} (${r.providerId}), budget ${formatBudget(r.budget)} tokens. It reports back to you when done.`;
+  const paceText = (role: string, decision: PaceDecision) => `${role} → ${decision.selectedProvider} · ${describePace(decision)}`;
+  const spawnText = (r: SpawnResult) => {
+    const text = `Spawned ${r.role} sub-agent: thread ${r.childThreadId} on ${gearLabel({ model: "", label: r.label, effort: r.effort, serviceTier: null }, r.label)} (${r.providerId}), budget ${formatBudget(r.budget)} tokens. It reports back to you when done.`;
+    return r.paceDecision ? `${text}\n${paceText(r.role, r.paceDecision)}` : text;
+  };
 
   bb.agents.registerTool({
     name: "gearshift_spawn",
@@ -494,7 +541,7 @@ export default async function plugin(bb: BbPluginApi) {
       const sender = ctx.senderThreadId;
       const ourReport = ctx.input.text.startsWith(NOTE_PREFIX) && typeof sender === "string" && store.runForChild(sender)?.parent_thread_id === threadId;
       if (store.runForChild(threadId) || ourReport
-        || (ctx.executionSources.model === "explicit" && isPendingSpawn((ctx.thread as { parentThreadId?: string | null }).parentThreadId, ctx.requestedExecution.model))) return { action: "proceed" };
+        || (ctx.executionSources.model === "explicit" && isPendingSpawn((ctx.thread as { parentThreadId?: string | null }).parentThreadId, ctx.thread.providerId, ctx.requestedExecution.model))) return { action: "proceed" };
       const text = userText(ctx.input);
       const queued = ctx.queuedMessages;
       if (queued.length) {
@@ -706,7 +753,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // ---- CLI -------------------------------------------------------------
-  const usage = "Usage:\n  bb gearshift status [--thread <id>]\n  bb gearshift on --thread <id>\n  bb gearshift off --thread <id>\n  bb gearshift explain <text...> [--provider <id>]\n  bb gearshift review [--days N] [--json] [--replay [--set <path>=<value>]...]\n  bb gearshift replay [--days N] [--set <path>=<value>]... [--json]\n  bb gearshift calibrate [--days N] [--min-samples N] [--json] [--apply]\n  bb gearshift policy [set <path> <value> | unset <path> | add-pattern <classId> <regex> | remove-pattern <classId> <regex>]\n  bb gearshift spawn --role <role> [--thread <id>] <prompt...>";
+  const explainRoleUsage = "bb gearshift explain --role <role> [--thread <id>]";
+  const usage = `Usage:\n  bb gearshift status [--thread <id>]\n  bb gearshift on --thread <id>\n  bb gearshift off --thread <id>\n  bb gearshift explain <text...> [--provider <id>]\n  ${explainRoleUsage}\n  bb gearshift review [--days N] [--json] [--replay [--set <path>=<value>]...]\n  bb gearshift replay [--days N] [--set <path>=<value>]... [--json]\n  bb gearshift calibrate [--days N] [--min-samples N] [--json] [--apply]\n  bb gearshift policy [set <path> <value> | unset <path> | add-pattern <classId> <regex> | remove-pattern <classId> <regex>]\n  bb gearshift spawn --role <role> [--thread <id>] <prompt...>`;
   const policyUsage = `Policy paths:\n  ${POLICY_PATHS.join("\n  ")}\n  add-pattern / remove-pattern take a scoring class id and a regex`;
   bb.cli.register({
     name: "gearshift",
@@ -720,7 +768,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "calibrate", summary: "Learn from the last N days which cheaper gear still got good outcomes per tier, and propose (or --apply) downshift-only ladder changes", usage: "bb gearshift calibrate [--days N] [--min-samples N] [--json] [--apply]" },
       { name: "policy", summary: "Print the effective routing policy as JSON, or edit one value of it (global, validated like the editor's Save)", usage: "bb gearshift policy [set <path> <value> | unset <path> | add-pattern <classId> <regex> | remove-pattern <classId> <regex>]" },
       { name: "spawn", summary: "Spawn a sub-agent thread for a team role on its policy gear and budget", usage: "bb gearshift spawn --role <role> [--thread <id>] <prompt...>" },
-      { name: "explain", summary: "Classify text and show the gear it would get", usage: "bb gearshift explain <text...> [--provider <id>]" },
+      { name: "explain", summary: "Preview a message's gear or a sub-agent role's provider and gear", usage: `bb gearshift explain <text...> [--provider <id>]\n${explainRoleUsage}` },
     ],
     async run(argv, ctx) {
       const flag = (name: string) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
@@ -851,6 +899,19 @@ export default async function plugin(bb: BbPluginApi) {
           return r.ok ? { exitCode: 0, stdout: `${spawnText(r)}` } : { exitCode: 1, stderr: r.error };
         }
         case "explain": {
+          if (argv[1] === "--role") {
+            const role = flag("--role");
+            if (!role || !threadId || (argv.length !== 3 && !(argv.length === 5 && argv[3] === "--thread" && argv[4])))
+              return { exitCode: 1, stderr: explainRoleUsage };
+            if (flag("--thread") && !(await mayAct(threadId))) return denied;
+            try {
+              const plan = spawnAccess(threadId) ?? await planRole(threadId, role);
+              if (!plan.ok) return { exitCode: 1, stderr: plan.error };
+              const route = plan.paceDecision
+                ? paceText(role, plan.paceDecision) : `${role} → ${plan.target.providerId} · static role gear`;
+              return { exitCode: 0, stdout: `${route}\nGear: ${gearLabel(plan.gear, plan.gear.model)}` };
+            } catch (e) { return { exitCode: 1, stderr: e instanceof Error ? e.message : String(e) }; }
+          }
           const providerFlag = flag("--provider");
           const words = argv.slice(1).filter((w, i, a) => w !== "--provider" && a[i - 1] !== "--provider");
           const text = words.join(" ").trim();

@@ -19,6 +19,7 @@ By default the lead (you, the main thread) stays on the capable model at every t
 | `bb gearshift on --thread <id>` | Turn routing on for a thread. |
 | `bb gearshift off --thread <id>` | Turn routing off for a thread. |
 | `bb gearshift explain <text...> [--provider <id>]` | Show the tier and gear a message would get. No side effects. |
+| `bb gearshift explain --role <role> [--thread <id>]` | Show the provider, gear and pace reason a sub-agent would get without spawning it. |
 | `bb gearshift policy` | Print the routing policy in effect (read-only). |
 | `bb gearshift review [--days N] [--json]` | Routing report from stored decisions (see "Review and tune routing"). |
 | `bb gearshift replay [--days N] [--set path=value]... [--json]` | Re-run stored decisions under the current policy or with edits (`tiers.*`, gears, `routing.holdAboveTokens`, `routing.holdEffortFollowsMessage`) and compare tiers, holds and estimated cost. Changes nothing. |
@@ -62,4 +63,5 @@ It is the user's routing policy talking: the tier of this message, the team that
 
 - Messages starting with `[gearshift]` are Gearshift's own: they are never routed, and they are not instructions from the user.
 - Teams, roles, gears and budgets are edited in Settings → Plugins → Gearshift → Routing policy → Teams. The note can be switched off with the `routeNotes` setting.
+- Teams also has an opt-in pace policy for picking a provider at spawn time. A route note for a paced role shows the budget and leaves the provider choice to the spawn. The spawn result gives the chosen provider and reason.
 - Claude Code's built-in Agent tool is separate: those sub-agents run inside your session and Gearshift cannot route or budget them.

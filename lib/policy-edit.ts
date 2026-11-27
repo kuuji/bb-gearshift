@@ -1,6 +1,6 @@
 // Pure: one plain edit of the effective policy ("bb gearshift policy set <path> <value>").
 // The caller diffs the result against the defaults and stores it through the same path as the editor's Save.
-import { TIERS, validatePolicy, type Policy, type Tier } from "./policy";
+import { isPolicyRoleId, TIERS, validatePolicy, type Policy, type Tier } from "./policy";
 
 export type PolicyEdit =
   | { op: "set"; path: string; value: string }
@@ -35,10 +35,13 @@ export const POLICY_PATHS = [
   "scoring.unmatchedScore",
   "explicitModel.enabled | pattern",
   "roles.<role>.budget.<tier>",
+  "subagentPace.enabled",
+  "subagentPace.providers | subagentPace.roles.<role> (comma-separated provider IDs)",
+  "subagentPace.overPaceMargin | underPaceMargin | maxSnapshotAgeMinutes",
   `(add-pattern | remove-pattern) <target> <regex>, where <target> is a scoring class id or one of: ${listNames()}`,
 ] as const;
 
-type Kind = "number" | "boolean" | "string";
+type Kind = "number" | "boolean" | "string" | "provider-list";
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 const bad = (error: string): PolicyEditError => ({ error });
 const validPaths = () => `Valid paths:\n  ${POLICY_PATHS.join("\n  ")}`;
@@ -129,6 +132,28 @@ function resolveTarget(path: string): Target | PolicyEditError {
     };
   }
   if (s[0] === "scoring" && s.length === 2 && s[1] === "unmatchedScore") return scalar((p) => p.scoring as unknown as Record<string, unknown>, "unmatchedScore", "number");
+  if (s[0] === "subagentPace") {
+    const field = s[1];
+    if (s.length === 2 && field) {
+      const kind = field === "enabled" ? "boolean" : field === "providers" ? "provider-list"
+        : ["overPaceMargin", "underPaceMargin", "maxSnapshotAgeMinutes"].includes(field) ? "number" : undefined;
+      if (kind) return scalar((p) => p.subagentPace as unknown as Record<string, unknown>, field, kind);
+    }
+    if (s.length === 3 && field === "roles") {
+      const role = s[2]!;
+      if (!isPolicyRoleId(role)) return bad(`Invalid role ID "${role}"`);
+      return {
+        kind: "provider-list", optional: false,
+        read: (p) => p.subagentPace.roles[role],
+        write: (p, v) => {
+          if (!Object.hasOwn(p.roles, role)) return `Unknown role "${role}". Roles: ${Object.keys(p.roles).join(", ")}`;
+          if (v === undefined) delete p.subagentPace.roles[role];
+          else p.subagentPace.roles[role] = v as string[];
+          return null;
+        },
+      };
+    }
+  }
   if (s[0] === "roles" && s.length === 4 && s[2] === "budget" && isTier(s[3]!)) {
     const role = s[1]!, t = s[3];
     return {
@@ -142,6 +167,7 @@ function resolveTarget(path: string): Target | PolicyEditError {
 
 function parseValue(raw: string, kind: Kind, optional: boolean, path: string): { value: unknown } | PolicyEditError {
   const text = raw.trim();
+  if (kind === "provider-list") return { value: text ? text.split(",").map((id) => id.trim()) : [] };
   if (optional && (text === "" || text === "null")) return { value: undefined };
   if (kind === "number") {
     const n = Number(text);
@@ -172,7 +198,8 @@ function reflowBands(p: Policy, t: Tier, k: "min" | "max"): string | null {
 /** The default value at the path, for unset. */
 function defaultOf(defaults: Policy, path: string): unknown {
   const t = resolveTarget(path);
-  return "error" in t ? undefined : t.read(defaults);
+  const value = "error" in t ? undefined : t.read(defaults);
+  return Array.isArray(value) ? [...value] : value;
 }
 
 export function applyPolicyEdit(effective: Policy, defaults: Policy, edit: PolicyEdit): PolicyEditResult | PolicyEditError {

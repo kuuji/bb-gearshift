@@ -250,17 +250,19 @@ export function PatternsField({
 }
 
 export function IconButton({
-  name, label, onClick, disabled, className,
-}: { name: string; label: string; onClick: () => void; disabled?: boolean; className?: string }) {
+  name, label, onClick, disabled, keepFocusWhenDisabled, className,
+}: { name: string; label: string; onClick: () => void; disabled?: boolean; keepFocusWhenDisabled?: boolean; className?: string }) {
   return (
     <button
       type="button"
       aria-label={label}
       title={label}
-      disabled={disabled}
-      onClick={onClick}
+      disabled={keepFocusWhenDisabled ? undefined : disabled}
+      aria-disabled={keepFocusWhenDisabled ? disabled : undefined}
+      onClick={disabled ? undefined : onClick}
       className={cn(
         "inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40",
+        keepFocusWhenDisabled && "aria-disabled:pointer-events-none aria-disabled:opacity-40",
         className,
       )}
     >

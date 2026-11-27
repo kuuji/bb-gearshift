@@ -9,6 +9,7 @@ import { useEditor } from "./context";
 import { ChangedMark, IconButton, IssueList, NumberInput, Section, SectionReset } from "./fields";
 import { describeResolution, resolveModelClient, STANDARD_EFFORTS, type ModelInfo } from "./gear-resolve";
 import { ModelPicker } from "./gears-tab";
+import { PaceSettings, ProviderPreferenceField } from "./pace-settings";
 import type { Policy } from "@/lib/policy";
 import { delAt, getAt, isChanged, issuesUnder, TIER_ORDER, type TierName } from "./helpers";
 
@@ -151,9 +152,10 @@ function BudgetRow({ role }: { role: string }) {
 
 function removeRole(p: Policy, role: string): Policy {
   const { [role]: _gone, ...roles } = p.roles;
+  const { [role]: _preference, ...paceRoles } = p.subagentPace.roles;
   const teams = Object.fromEntries(TIER_ORDER.map((t) => [t, { ...p.teams[t], roles: p.teams[t].roles.filter((r) => r !== role) }])) as Policy["teams"];
   const signalRoles = Object.fromEntries(Object.entries(p.signalRoles).map(([c, l]) => [c, l.filter((r) => r !== role)]).filter(([, l]) => (l as string[]).length > 0));
-  return { ...p, roles, teams, signalRoles };
+  return { ...p, roles, teams, signalRoles, subagentPace: { ...p.subagentPace, roles: paceRoles } };
 }
 
 function AddRole() {
@@ -236,6 +238,12 @@ function RoleSection({ role }: { role: string }) {
       {listed.map((p) => <RoleGearRow key={p.id} role={role} providerId={p.id} name={p.displayName || p.id} providerModels={providerModels} allProviders={allProviders} />)}
       {extra.map((id) => <RoleGearRow key={id} role={role} providerId={id} name={id} providerModels={providerModels} allProviders={allProviders} />)}
       <RoleGearRow role={role} providerId="*" name="All other providers" providerModels={providerModels} allProviders={allProviders} />
+      <ProviderPreferenceField
+        label={`${role} provider preference`}
+        hint="Leave empty to use the default provider preference."
+        path={["subagentPace", "roles", role]}
+        omitEmpty
+      />
       <BudgetRow role={role} />
       <IssueList issues={issuesUnder(issues, `roles.${role}.budget`)} />
     </Section>
@@ -251,6 +259,7 @@ export function TeamsTab() {
         each size gets, then what each role runs on and how many tokens it may spend before Gearshift stops it.
       </p>
       <p className="text-xs text-muted-foreground">The lead is this thread: its model is the tier's gear (Gears tab).</p>
+      <PaceSettings />
       <h3 className="text-sm font-medium">Teams by size</h3>
       {TIER_ORDER.map((t) => <TeamSection key={t} tier={t} />)}
       <SignalRoles />

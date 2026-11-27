@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import { CLAUDE_CATALOG, CODEX_CATALOG } from "./fixtures";
-import { Store, fingerprint } from "./store";
+import { MIGRATIONS, Store, fingerprint } from "./store";
 
 type Row = ReturnType<typeof makeQueueEntry>;
 const PROVIDER = "claude-code";
@@ -15,7 +15,7 @@ const sdkModels = CLAUDE_CATALOG.map((m) => ({
   supportedServiceTiers: m.serviceTiers.map((id) => ({ id })),
 }));
 
-interface Opts { settings?: Record<string, boolean | number>; models?: (a: Record<string, unknown>) => Promise<unknown>; defaults?: () => Promise<unknown>; threads?: Record<string, unknown>; hosts?: unknown[] }
+interface Opts { settings?: Record<string, boolean | number>; models?: (a: Record<string, unknown>) => Promise<unknown>; defaults?: () => Promise<unknown>; threads?: Record<string, unknown>; hosts?: unknown[]; sdk?: Record<string, unknown> }
 
 async function setup(o: Opts = {}) {
   // In-memory queue model: rows the plugin can list and amend.
@@ -30,6 +30,7 @@ async function setup(o: Opts = {}) {
     pluginId: "gearshift", agentSkillIds: ["gearshift"],
     ...(o.settings ? { settings: o.settings } : {}),
     sdk: {
+      ...o.sdk,
       providers: { models: o.models ?? (async () => ({ models: sdkModels })) },
       ...(o.hosts ? { hosts: { list: async () => o.hosts } } : {}),
       threads: {
@@ -490,6 +491,218 @@ describe("budget guard", () => {
     await g.emit("other-thread");
     expect(g.send).not.toHaveBeenCalled();
     expect(g.stop).not.toHaveBeenCalled();
+  });
+});
+
+describe("pace-aware sub-agent routing", () => {
+  const codex = "codex";
+  const now = Date.parse("2026-11-26T12:00:00Z");
+  const listMethod = "provider-usage.v1.listResources";
+  const getMethod = "provider-usage.v1.getResource";
+  const codexModels = CODEX_CATALOG.map((model) => ({
+    id: model.id, displayName: model.displayName, isDefault: model.isDefault,
+    supportedReasoningEfforts: model.efforts.map((reasoningEffort) => ({ reasoningEffort })),
+    supportedServiceTiers: [],
+  }));
+  type UsageCall = { method: string; pluginId: string; input: { resourceId?: string; refresh?: boolean }; signal?: AbortSignal };
+  const resource = (providerId: string, hostId: string) => ({
+    id: `${providerId}-${hostId}`, providerId, label: providerId, accountKey: "private-account",
+    scope: { kind: "host", hostId, hostName: hostId },
+  });
+  const measurement = (usedPercent: number, unknown = false) => ({
+    accountKey: "private-account", observedAt: now,
+    usage: {
+      status: "ok", plan: null, planLabel: null, accountEmail: "private@example.test",
+      windows: [{ id: "short", kind: "five-hour", label: "Five hours", usedPercent,
+        resetsAt: unknown ? null : new Date(now + 2.5 * 3600_000).toISOString(), model: null, cost: null }],
+    },
+  });
+  const pin = { roles: { review: { gears: { [PROVIDER]: { model: "gpt-6", effort: "medium", providerId: codex } } } } };
+
+  async function paceSetup(options: {
+    enabled?: boolean; roleOrder?: string[]; pinned?: boolean; claude?: number; codex?: number;
+    failure?: "missing" | "malformed" | "timeout"; unknown?: boolean; incompatibleClaude?: boolean; noCandidateCatalogs?: boolean; delay?: number;
+  } = {}) {
+    vi.setSystemTime(now);
+    const environment = vi.fn(async () => ({ id: "env1", hostId: "right-host" }));
+    const discover = vi.fn(async () => [PROVIDER, codex].map((id) => ({ pluginId: `provider-${id}` })));
+    const rpc = vi.fn(async ({ method, pluginId, input }: UsageCall): Promise<unknown> => {
+      const provider = pluginId.replace(/^provider-/, "");
+      if (method === listMethod) {
+        return { resources: [
+          resource(provider, "wrong-host"),
+          ...(options.failure === "missing" && provider === codex ? [] : [resource(provider, "right-host")]),
+        ] };
+      }
+      if (method !== getMethod) throw new Error(`Unexpected usage method ${method}`);
+      if (options.failure === "timeout" && provider === codex) return new Promise(() => {});
+      if (options.failure === "malformed" && provider === codex) return { observedAt: "invalid" };
+      if (options.delay) await new Promise((resolve) => setTimeout(resolve, options.delay));
+      if (input.resourceId !== resource(provider, "right-host").id) throw new Error("Wrong host");
+      return measurement(provider === codex ? options.codex ?? 20 : options.claude ?? 20, options.unknown);
+    });
+    const models = vi.fn(async ({ providerId, environmentId }: Record<string, unknown>) => {
+      if (options.noCandidateCatalogs && providerId === codex) return { models: [] };
+      return { models: providerId === codex ? codexModels : options.incompatibleClaude && environmentId === "env1" ? [] : sdkModels };
+    });
+    let nextChild = 0;
+    const spawn = vi.fn(async (_args: Record<string, unknown>) => ({ id: `pace-child-${++nextChild}` }));
+    const s = await setup({
+      models, threads: {
+        get: async ({ threadId }: { threadId: string }) => makeThreadResponse({
+          id: threadId, providerId: PROVIDER, environmentId: "env1", projectId: "p1", hostId: "wrong-host",
+        } as never),
+        spawn,
+      },
+      sdk: { environments: { get: environment }, plugins: { experimental_discoverRpc: discover, callRpc: rpc } },
+    });
+    const overrides = {
+      teams: { medium: { roles: ["review"], summary: "review the diff" } },
+      ...(options.pinned ? pin : {}),
+      ...(options.enabled === undefined ? {} : {
+        subagentPace: {
+          enabled: options.enabled, providers: options.noCandidateCatalogs ? [codex] : [PROVIDER, codex],
+          roles: options.roleOrder ? { review: options.roleOrder } : {},
+        },
+      }),
+    };
+    expect(await s.harness.behavior.callRpc("savePolicy", { overrides })).toMatchObject({ ok: true });
+    await s.hook(s.ctx(MEDIUM));
+    models.mockClear();
+    const tool = () => s.harness.behavior.callAgentTool("gearshift_spawn", { role: "review", prompt: "review this" }, { threadId: T } as never);
+    const cli = (command: "spawn" | "explain", caller = T) => s.harness.inspection.registrations.cli!.run(
+      [command, "--role", "review", "--thread", T, ...(command === "spawn" ? ["review this"] : [])],
+      { threadId: caller } as never,
+    );
+    const overview = async () => (await s.harness.behavior.callRpc("overview", { days: 1 }) as {
+      fanout: { recent: unknown[] };
+    }).fanout.recent;
+    return { ...s, discover, environment, rpc, models, spawn, tool, cli, overview };
+  }
+
+  it("reads a pre-upgrade run with a null pace decision after migration", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "gearshift" });
+    const db = bb.storage.database();
+    const beforePace = MIGRATIONS.findIndex((statement) => statement === "ALTER TABLE runs ADD COLUMN pace_decision TEXT");
+    expect(beforePace).toBeGreaterThan(0);
+    bb.storage.migrate(db, MIGRATIONS.slice(0, beforePace));
+    db.prepare(`INSERT INTO runs (parent_thread_id, child_thread_id, role, tier, provider, budget, started_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(T, "old-child", "review", "medium", codex, 250_000, Date.now());
+
+    await plugin(bb);
+
+    expect(await harness.behavior.callRpc("overview", { days: 1 })).toMatchObject({
+      fanout: { recent: [{ childThreadId: "old-child", providerId: codex, paceDecision: null }] },
+    });
+  });
+
+  it("keeps a disabled cross-provider spawn byte-identical to the default path and skips usage", async () => {
+    const legacy = await paceSetup({ pinned: true });
+    const disabled = await paceSetup({ enabled: false, pinned: true });
+    await legacy.tool();
+    await disabled.tool();
+    expect(legacy.spawn.mock.calls[0]?.[0]).toMatchObject({ providerId: codex, model: "gpt-6" });
+    expect(JSON.stringify(disabled.spawn.mock.calls)).toBe(JSON.stringify(legacy.spawn.mock.calls));
+    expect(disabled.environment).not.toHaveBeenCalled();
+    expect(disabled.discover).not.toHaveBeenCalled();
+    expect(disabled.rpc).not.toHaveBeenCalled();
+    expect(await disabled.overview()).toMatchObject([{ providerId: codex, paceDecision: null }]);
+  });
+
+  it.each(["missing", "malformed", "timeout"] as const)("retains the exact legacy pin when usage is %s", async (failure) => {
+    const legacy = await paceSetup({ pinned: true });
+    await legacy.tool();
+    const failing = await paceSetup({ enabled: true, pinned: true, failure, claude: 20, roleOrder: [PROVIDER] });
+    const spawn = failing.tool();
+    await vi.advanceTimersByTimeAsync(2000);
+    await spawn;
+    expect(JSON.stringify(failing.spawn.mock.calls)).toBe(JSON.stringify(legacy.spawn.mock.calls));
+    expect(await failing.overview()).toMatchObject([{ providerId: codex, paceDecision: { selectedProvider: codex, reason: "usage-unavailable" } }]);
+  });
+
+  it("skips an over-pace favorite, uses the reused environment and shares a decision across explain, CLI and tool", async () => {
+    const s = await paceSetup({ enabled: true, claude: 80 });
+    expect(await s.cli("explain", "unrelated-thread")).toMatchObject({ exitCode: 1 });
+    expect(await s.cli("explain")).toMatchObject({ exitCode: 0, stdout: expect.stringContaining(codex) });
+    expect(s.spawn).not.toHaveBeenCalled();
+    expect(await s.overview()).toEqual([]);
+    const toolResult = JSON.stringify(await s.tool());
+    const cli = await s.cli("spawn");
+    expect(toolResult).toContain("claude-code 30 pp over pace");
+    expect(cli).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("claude-code 30 pp over pace") });
+    expect(s.spawn).toHaveBeenCalledTimes(2);
+    expect(s.spawn.mock.calls[0]?.[0]).toEqual(s.spawn.mock.calls[1]?.[0]);
+    expect(s.spawn.mock.calls[0]?.[0]).toMatchObject({
+      providerId: codex, environment: { type: "reuse", environmentId: "env1" },
+      executionInputSources: { providerId: "explicit", model: "explicit", reasoningLevel: "explicit" },
+    });
+    expect(codexModels.map(({ id }) => id)).toContain(s.spawn.mock.calls[0]?.[0].model);
+    expect(s.environment).toHaveBeenCalledWith(expect.objectContaining({ environmentId: "env1" }));
+    for (const providerId of [PROVIDER, codex]) {
+      expect(s.models).toHaveBeenCalledWith(expect.objectContaining({ providerId, environmentId: "env1" }));
+    }
+    const reads = s.rpc.mock.calls.map(([args]) => args).filter(({ method }) => method === getMethod);
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+    for (const { pluginId, input } of reads) {
+      expect(input).toEqual({ resourceId: `${pluginId.replace(/^provider-/, "")}-right-host`, refresh: false });
+    }
+    const outcome = {
+      providerId: codex,
+      paceDecision: {
+        selectedProvider: codex, reason: "comfortably-under-pace",
+        candidates: [
+          { providerId: PROVIDER, vetoed: true, windows: [{ kind: "five-hour", delta: 30 }] },
+          { providerId: codex, vetoed: false, windows: [{ kind: "five-hour", delta: -30 }] },
+        ],
+      },
+    };
+    const runs = await s.overview();
+    expect(runs).toMatchObject([outcome, outcome]);
+    expect(JSON.stringify(runs)).not.toContain("private");
+    expect(JSON.stringify(s.db.prepare("SELECT pace_decision FROM runs").all())).not.toContain("private");
+  });
+
+  it("keeps the legacy gear when no pace candidate resolves and skips usage reads", async () => {
+    const s = await paceSetup({ enabled: true, noCandidateCatalogs: true });
+    await s.tool();
+    expect(s.discover).not.toHaveBeenCalled();
+    expect(s.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: PROVIDER }));
+    expect(await s.overview()).toMatchObject([{ providerId: PROVIDER, paceDecision: { reason: "no-candidate" } }]);
+  });
+
+  it.each([
+    { label: "Codex-first review", roleOrder: [codex, PROVIDER], selectedProvider: codex, reason: "comfortably-under-pace" },
+    { label: "neither provider comfortably under pace", claude: 50, codex: 49, selectedProvider: PROVIDER, reason: "within-pace" },
+    { label: "all vetoed", claude: 80, codex: 90, selectedProvider: PROVIDER, reason: "all-over-pace" },
+    { label: "valid snapshots with unknown windows", unknown: true, roleOrder: [codex, PROVIDER], selectedProvider: codex, reason: "unknown-pace" },
+    { label: "first choice missing its environment catalog", incompatibleClaude: true, selectedProvider: codex, reason: "comfortably-under-pace" },
+    { label: "global order yields to explicit pin", pinned: true, selectedProvider: codex, reason: "comfortably-under-pace" },
+    { label: "role order precedes appended legacy pin", pinned: true, roleOrder: [PROVIDER], codex: 80, selectedProvider: PROVIDER, reason: "comfortably-under-pace" },
+  ])("selects the expected gear for $label", async ({ selectedProvider, reason, ...options }) => {
+    const s = await paceSetup({ enabled: true, ...options });
+    await s.tool();
+    expect(s.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: selectedProvider }));
+    expect(await s.overview()).toMatchObject([{ providerId: selectedProvider, paceDecision: { selectedProvider, reason } }]);
+  });
+
+  it("coalesces simultaneous usage reads and bypasses routing on the switched child's first dispatch", async () => {
+    const s = await paceSetup({ enabled: true, claude: 80, delay: 25 });
+    let childIndex = 0;
+    s.spawn.mockImplementation(async (args) => {
+      const id = `pace-child-${++childIndex}`;
+      expect(await s.hook(s.ctx(SMALL, {
+        thread: { id, providerId: codex, parentThreadId: T },
+        executionSources: { model: "explicit" },
+        requestedExecution: { providerId: codex, model: args.model, reasoningLevel: args.reasoningLevel },
+      }))).toEqual({ action: "proceed" });
+      return { id };
+    });
+    const spawns = Promise.all([s.tool(), s.tool()]);
+    await vi.advanceTimersByTimeAsync(2000);
+    await spawns;
+    expect(s.spawn).toHaveBeenCalledTimes(2);
+    expect(s.rpc.mock.calls.filter(([args]) => args.method === getMethod)).toHaveLength(2);
+    expect(await s.overview()).toMatchObject([{ providerId: codex }, { providerId: codex }]);
   });
 });
 

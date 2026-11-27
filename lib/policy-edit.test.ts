@@ -233,6 +233,49 @@ describe("POLICY_PATHS", () => {
   });
 });
 
+describe("applyPolicyEdit: sub-agent pace", () => {
+  it.each([
+    ["enabled", "on", true],
+    ["overPaceMargin", "12.5", 12.5],
+    ["underPaceMargin", "0", 0],
+    ["maxSnapshotAgeMinutes", "30", 30],
+  ] as const)("sets and unsets %s", (field, raw, value) => {
+    const path = `subagentPace.${field}`;
+    const changed = ok(set(path, raw)).policy;
+    expect(changed.subagentPace[field]).toBe(value);
+    expect(ok(unset(path), changed).policy.subagentPace).toEqual(D.subagentPace);
+  });
+
+  it("sets ordered provider lists and removes or restores them with unset", () => {
+    const global = "subagentPace.providers";
+    const role = "subagentPace.roles.review";
+    const configured = ok(set(global, "codex, claude-code")).policy;
+    const result = ok(set(role, " claude-code, codex "), configured);
+    const overrides = diffOverrides(D, result.policy);
+    expect(overrides).toEqual({ subagentPace: { providers: ["codex", "claude-code"], roles: { review: ["claude-code", "codex"] } } });
+    expect(mergePolicy(D, overrides)).toEqual(result.policy);
+    expect(result.after).toBe('["claude-code","codex"]');
+    expect(ok(unset(role), result.policy).policy).toEqual(configured);
+    expect(ok(unset(global), configured).policy).toEqual(D);
+    expect(ok(set(role, ""), result.policy).policy.subagentPace.roles.review).toEqual([]);
+  });
+
+  it.each(["codex,codex", "codex,", ",codex", "codex,,claude-code", "co dex", "*", "Codex"])(
+    "rejects ill-formed provider lists (%s)", (raw) => {
+      expect(err(set("subagentPace.providers", raw))).toMatch(/subagentPace\.providers\[/);
+      expect(err(set("subagentPace.roles.review", raw))).toMatch(/subagentPace\.roles\.review\[/);
+    },
+  );
+
+  it("rejects unsafe or absent role IDs and invalid ranges", () => {
+    for (const role of ["__proto__", "constructor", "not-a-role"]) {
+      expect(err(set(`subagentPace.roles.${role}`, "codex"))).toMatch(/Invalid role ID|Unknown role/);
+    }
+    expect(err(set("subagentPace.overPaceMargin", "101"))).toContain("subagentPace.overPaceMargin");
+    expect(err(set("subagentPace.maxSnapshotAgeMinutes", "1.5"))).toContain("subagentPace.maxSnapshotAgeMinutes");
+  });
+});
+
 describe("applyPolicyEdit: roles and unknown paths", () => {
   it("edits a role budget in spend tokens", () => {
     expect(ok(set("roles.implement.budget.large", "500000")).policy.roles.implement!.budget.large).toBe(500000);

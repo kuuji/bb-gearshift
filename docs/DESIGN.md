@@ -356,6 +356,14 @@ plus `requestedFamily` from `explicitModel.pattern` when enabled.
   "serviceTierMultipliers": { "fast": 2 },
   "baselineModel": null,
   "routing": { "defaultOn": true, "respectManualPicks": true, "routeAgentMessages": true, "holdAboveTokens": 60000, "holdEffortFollowsMessage": true, "downshiftBias": true },
+  "subagentPace": {
+    "enabled": false,
+    "providers": [],
+    "roles": {},
+    "overPaceMargin": 5,
+    "underPaceMargin": 5,
+    "maxSnapshotAgeMinutes": 15
+  },
   "scoring": {
     "trivial": {
       "maxChars": 60,
@@ -491,11 +499,19 @@ page's **Improve my rules** button only seeds a new-thread draft (`components/re
 
 ## Teams and sub-agents (`lib/team.ts`, `server.ts`)
 
-Policy schema (both are plain policy keys, merged like `gears`; roles replace per role name and per provider key):
+These policy keys define teams, role gears and optional provider preferences.
 
 - `teams: Record<Tier, { summary: string; roles: string[] }>`: which roles a message of that tier gets. Every listed role must exist in `roles`.
 - `roles: Record<name, { gears: Record<providerId | "*", RoleGearSpec>; budget: Record<Tier, number> }>`. `RoleGearSpec` is a `GearSpec` plus `providerId?` (run the child on another provider) and `effortMediumUp?` (effort used from the medium tier up). `gears` is keyed by the parent thread's provider with `"*"` as fallback. `budget` is in spend tokens.
 - Spend tokens = input + cache writes + output + 0.1 x cache reads (`spendTokens`), from host token classes only.
+- `subagentPace` controls provider selection at spawn. The global and per-role lists replace as units. Per-role entries merge by role ID, with `null` removing an entry in policy overrides. Existing role IDs are required.
+
+**Provider pace.** After role authorization, the spawn planner captures the legacy target. With
+pace enabled and a nonempty preference list, it resolves usable candidate gears in the reused
+environment and compares that environment host's usage snapshots. The pure selector uses the
+worst known delta for each candidate. The nullable `runs.pace_decision` field holds the provider
+IDs, per-window deltas and the fallback or selection reason. See [preference precedence and
+fallbacks](routing-policy.md#route-sub-agents-by-subscription-pace).
 
 **Route note.** In `message.dispatch`, a first attempt from a user or agent whose tier is medium or larger, or a small tier whose signals added a fan-out role (and whose action is shift, keep or hold: a model picked by hand is never held just to add a note) gets one line, `formatRouteNote`: tier, score, team summary, each role with its resolved gear and budget, then the lead instruction (`LEAD_INSTRUCTION` in `lib/team.ts`): "you are the lead: plan and synthesize on this gear, and fan the gathering and building out to these roles with the gearshift_spawn tool (independent pieces in parallel, one sub-agent per source or area); do small lookups yourself". It is appended to the queued row as an agent-only text block through the same amend as a gear shift (`amendOne`), so the user never sees it. A row that already carries a `[gearshift]` block is never amended twice. When there is no gear change, the amend is note-only and the hook still waits once ("Adding the team note") and releases on re-attempt. Switch: `routeNotes`.
 
@@ -815,6 +831,8 @@ writes `thread_prefs` from it and deletes it.
 
 `bb gearshift status [--thread <id>]`, `bb gearshift on|off --thread <id>`,
 `bb gearshift explain <text…> [--provider <id>]` (classification and gear, no side effects).
+`bb gearshift explain --role <role> --thread <id>` previews the spawn planner's provider,
+gear and pace reason without creating a thread.
 `bb gearshift review [--days N] [--json]` prints the routing report (`lib/review.ts`), default
 30 days. `bb gearshift policy set <path> <value>`, `policy unset <path>`,
 `policy add-pattern <classId> <regex>` and `policy remove-pattern <classId> <regex>` edit the

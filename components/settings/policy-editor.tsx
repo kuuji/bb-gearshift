@@ -22,7 +22,7 @@ type TabId = "gears" | "teams" | "scoring" | "try";
 /** Which top-level policy keys (and error path prefixes) belong to each tab. */
 const TAB_KEYS: Partial<Record<TabId, string[]>> = {
   gears: ["gears"],
-  teams: ["teams", "roles"],
+  teams: ["teams", "roles", "subagentPace"],
   scoring: ["tiers", "scoring", "explicitModel", "skipPatterns"],
 };
 

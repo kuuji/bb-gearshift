@@ -261,6 +261,55 @@ The agent can only spawn roles listed in its note: the tier's team plus any sign
 
 A role can run on a different provider than the parent (set a provider override on its gear). Edit all of this in the **Teams** tab of the Routing policy editor. Sub-agents Gearshift spawns keep the gear it gave them; they are never re-routed. [How it works](how-it-works.md#sub-agents) covers the internals: the route note, `gearshift_spawn`, the budget guard and the run report.
 
+### Route sub-agents by subscription pace
+
+In **Teams → Sub-agent provider pace**, turn on **Route by subscription pace**, add providers in
+preference order, and save. Set a role-specific order under **Roles**. Each list accepts up to 16
+distinct provider IDs. By default, the lists are empty and routing by pace is off.
+
+| Configuration for the requested role | Candidate order |
+|---|---|
+| Pace disabled or both applicable lists empty | Use the original role gear and provider with the same spawn payload |
+| Nonempty role list | Use the role list and append the explicit provider from the legacy gear row if absent |
+| Global list only | Start with the explicit provider from the legacy gear row, if set, then add the global list in order without duplicates |
+
+The legacy gear row is the role row keyed by the parent provider, with `*` as its fallback.
+An explicit provider in that row is a preference that pace can override. Each candidate needs
+a gear that can run on that provider and a matching model in the reused environment.
+
+Pace is the percentage of allowance used minus the percentage of the window elapsed at the
+snapshot. With the default margins, any known window above +5 percentage points vetoes that
+provider. Gearshift first tries providers whose known windows are all at or below −5 points,
+then other providers without a veto. Within each group it follows the candidate order. Unknown
+windows neither veto a provider nor supply evidence that it is comfortably under pace.
+
+| Allowance used | Window elapsed | Delta | Result with default margins |
+|---|---|---|---|
+| 80% | 95% | −15 pp | Comfortably under if its other known windows also qualify |
+| 80% | 30% | +50 pp | Vetoed even if another window is comfortably under |
+
+If all usable candidates are vetoed, Gearshift falls back to the first usable preference. It
+does the same when valid snapshots give no known windows, including snapshots past their age
+limit. If a required host snapshot is missing, fails, or is malformed, Gearshift uses the exact
+original spawn payload. It also uses the original gear if no configured candidate can run.
+
+The CLI accepts a comma-separated list of provider IDs for `subagentPace.providers` and
+`subagentPace.roles.<role>`. Quote the list if you include spaces around commas.
+
+```sh
+bb gearshift policy set subagentPace.providers codex,claude-code
+bb gearshift policy set subagentPace.roles.qa claude-code,codex
+bb gearshift policy set subagentPace.enabled true
+bb gearshift policy unset subagentPace.roles.qa
+bb gearshift explain --role qa --thread <id>
+```
+
+`unset` restores the default for the path. An empty role list uses the global preference.
+`subagentPace.overPaceMargin` and `subagentPace.underPaceMargin` accept 0–100 percentage points
+and default to 5 each. `subagentPace.maxSnapshotAgeMinutes` defaults to 15 and accepts whole
+minutes from 1 to 1,440. The role form of `explain` previews the provider and gear without
+spawning a child.
+
 ### Tuning teams, roles and budgets
 
 All in the **Teams** tab. Budgets are in thousands of tokens.

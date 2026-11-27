@@ -1,9 +1,29 @@
 import { useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { OverviewDto } from "@/lib/contract";
+import { describePace } from "@/lib/pace";
 import { Muted, SectionCard } from "./badges";
 import { formatClock, formatPercent, formatTier, formatTokens } from "../format";
 
 type Fanout = OverviewDto["fanout"];
+const deltaFormat = new Intl.NumberFormat("en", { signDisplay: "exceptZero", maximumFractionDigits: 1 });
+
+function RunProvider({ providerId, decision }: { providerId: string; decision: Fanout["recent"][number]["paceDecision"] }) {
+  if (!decision) return <div className="text-muted-foreground">{providerId}</div>;
+  const label = `${providerId} · ${describePace(decision)}`;
+  if (!decision.candidates.length) return <div className="text-muted-foreground">{label}</div>;
+  return (
+    <details className="text-muted-foreground">
+      <summary className="cursor-pointer">{label}</summary>
+      <ul className="mt-1 flex flex-col gap-1">
+        {decision.candidates.map(({ providerId: candidate, windows }) => (
+          <li key={candidate}>
+            {candidate} · {windows.map(({ kind, delta }) => `${kind} ${delta === null ? "unknown" : `${deltaFormat.format(delta)} pp`}`).join(", ") || "no windows"}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
 
 /** Lead vs sub-agent spend, runs by role, budget-used histogram and the newest runs. Host token classes only, no prices. */
 export function SubAgents({ data }: { data: Fanout }) {
@@ -55,7 +75,7 @@ export function SubAgents({ data }: { data: Fanout }) {
             </ul>
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Recent sub-agent runs">
             <table className="w-full min-w-[34rem] text-xs">
               <caption className="pb-1 text-left text-xs font-medium">Recent runs</caption>
               <thead className="text-left text-muted-foreground">
@@ -66,7 +86,10 @@ export function SubAgents({ data }: { data: Fanout }) {
                   <tr key={r.id}>
                     <td className="whitespace-nowrap py-1.5 pr-3 text-muted-foreground">{formatClock(r.startedAt)}</td>
                     <td className="py-1.5 pr-3">{r.role} <span className="text-muted-foreground">({formatTier(r.tier)})</span></td>
-                    <td className="whitespace-nowrap py-1.5 pr-3">{r.modelLabel ?? "unknown"}{r.effort ? ` · ${r.effort}` : ""}</td>
+                    <td className="min-w-36 py-1.5 pr-3">
+                      <div>{r.modelLabel ?? "unknown"}{r.effort ? ` · ${r.effort}` : ""}</div>
+                      <RunProvider providerId={r.providerId} decision={r.paceDecision} />
+                    </td>
                     <td className="whitespace-nowrap py-1.5 pr-3 text-right tabular-nums">{formatTokens(r.spent)} / {formatTokens(r.budget)}</td>
                     <td className="py-1.5 pr-3">{r.status}</td>
                     <td className="py-1.5"><button type="button" className="cursor-pointer text-primary underline-offset-4 hover:underline" onClick={() => navigate.toThread(r.childThreadId)}>{r.childThreadId.slice(0, 8)}</button></td>

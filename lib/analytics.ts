@@ -1,5 +1,5 @@
 // Pure aggregation: decision rows -> OverviewDto.
-import type { DecisionDto, OverviewDto } from "./contract";
+import { paceDecisionSchema, type DecisionDto, type OverviewDto } from "./contract";
 import { modelLabel } from "./models";
 import { spendTokens } from "./team";
 import type { DecisionRow, RunRow } from "./store";
@@ -30,6 +30,11 @@ const ROUTED = new Set(["shift", "keep", "hold"]);
 const HIST_BUCKETS = ["0-25%", "25-50%", "50-80%", "80-100%", "over 100%"] as const;
 const bucketOf = (f: number) => (f < 0.25 ? 0 : f < 0.5 ? 1 : f < 0.8 ? 2 : f <= 1 ? 3 : 4);
 
+function runPace(raw: string | null) {
+  if (!raw) return null;
+  try { return paceDecisionSchema.safeParse(JSON.parse(raw)).data ?? null; } catch { return null; }
+}
+
 /** Lead (decision turns) versus sub-agent (runs) spend, runs by role, over-budget runs and a budget-used histogram. */
 export function buildFanout(rows: DecisionRow[], runs: RunRow[], labels: ReadonlyMap<string, string> = new Map()): OverviewDto["fanout"] {
   const lead = rows.reduce((n, r) => n + (r.input_tokens === null ? 0 : spendTokens({ inputTokens: r.input_tokens ?? 0, outputTokens: r.output_tokens ?? 0, cacheReadTokens: r.cache_read_tokens ?? 0, cacheWriteTokens: r.cache_write_tokens ?? 0 })), 0);
@@ -49,7 +54,11 @@ export function buildFanout(rows: DecisionRow[], runs: RunRow[], labels: Readonl
     leadTokens: lead, subTokens: sub, runs: runs.length, overBudget: over,
     byRole: [...role.entries()].map(([name, e]) => ({ role: name, ...e })).sort((a, b) => b.count - a.count),
     budgetUsed: hist,
-    recent: runs.slice(-20).reverse().map((r) => ({ id: r.id, childThreadId: r.child_thread_id, role: r.role, tier: r.tier, modelLabel: r.model_label ?? (r.model ? modelLabel(r.model, labels) : null), effort: r.effort, spent: r.spent, budget: r.budget, status: r.status, startedAt: r.started_at })),
+    recent: runs.slice(-20).reverse().map((r) => ({
+      id: r.id, childThreadId: r.child_thread_id, role: r.role, tier: r.tier, providerId: r.provider,
+      modelLabel: r.model_label ?? (r.model ? modelLabel(r.model, labels) : null), effort: r.effort,
+      spent: r.spent, budget: r.budget, status: r.status, startedAt: r.started_at, paceDecision: runPace(r.pace_decision),
+    })),
   };
 }
 

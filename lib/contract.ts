@@ -82,6 +82,16 @@ export type ThreadStateDto = z.infer<typeof threadStateSchema>;
 
 const countRow = z.object({ count: z.number(), tokens: z.number(), costUsd: z.number().nullable() });
 
+export const paceDecisionSchema = z.object({
+  selectedProvider: z.string(),
+  reason: z.enum(["within-pace", "comfortably-under-pace", "all-over-pace", "unknown-pace", "usage-unavailable", "no-candidate"]),
+  candidates: z.array(z.object({
+    providerId: z.string(),
+    vetoed: z.boolean(),
+    windows: z.array(z.object({ kind: z.string(), delta: z.number().nullable() })),
+  })),
+});
+
 export const overviewSchema = z.object({
   days: z.number(),
   totals: z.object({
@@ -121,7 +131,11 @@ export const overviewSchema = z.object({
     byRole: z.array(z.object({ role: z.string(), count: z.number(), spent: z.number(), budget: z.number(), over: z.number() })),
     budgetUsed: z.array(z.object({ bucket: z.string(), count: z.number() })),
     /** Newest 20 runs. */
-    recent: z.array(z.object({ id: z.number(), childThreadId: z.string(), role: z.string(), tier: z.string(), modelLabel: z.string().nullable(), effort: z.string().nullable(), spent: z.number(), budget: z.number(), status: z.string(), startedAt: z.number() })),
+    recent: z.array(z.object({
+      id: z.number(), childThreadId: z.string(), role: z.string(), tier: z.string(), providerId: z.string(),
+      modelLabel: z.string().nullable(), effort: z.string().nullable(), spent: z.number(), budget: z.number(),
+      status: z.string(), startedAt: z.number(), paceDecision: paceDecisionSchema.nullable(),
+    })),
   }),
   threadsOff: z.number(),
 });

@@ -26,14 +26,40 @@ export function spendTokens(u: Usage): number {
 
 export interface RoleTarget { role: string; providerId: string; spec: RoleGearSpec; effort: string | undefined; budget: number }
 
+function targetForSpec(role: string, providerId: string, spec: RoleGearSpec, tier: Tier, budget: number): RoleTarget {
+  const effort = AT_LEAST_MEDIUM.has(tier) && spec.effortMediumUp ? spec.effortMediumUp : spec.effort;
+  return { role, providerId: spec.providerId ?? providerId, spec, effort, budget };
+}
+
 /** The role's gear spec for the parent's provider ("*" fallback), the provider it runs on, and its budget at the tier. Null for an unknown role. */
 export function roleTarget(policy: Policy, role: string, parentProviderId: string, tier: Tier): RoleTarget | null {
-  const r = policy.roles[role];
+  const r = Object.hasOwn(policy.roles, role) ? policy.roles[role] : undefined;
   if (!r) return null;
   const spec = r.gears[parentProviderId] ?? r.gears["*"];
-  if (!spec) return null;
-  const effort = AT_LEAST_MEDIUM.has(tier) && spec.effortMediumUp ? spec.effortMediumUp : spec.effort;
-  return { role, providerId: spec.providerId ?? parentProviderId, spec, effort, budget: r.budget[tier] };
+  return spec ? targetForSpec(role, parentProviderId, spec, tier, r.budget[tier]) : null;
+}
+
+export function paceProviders(policy: Policy, legacy: RoleTarget): string[] {
+  const pace = policy.subagentPace;
+  if (!pace.enabled) return [];
+  const byRole = pace.roles[legacy.role];
+  const order = byRole?.length ? byRole : pace.providers;
+  if (!order.length || !legacy.spec.providerId) return order;
+  const pin = legacy.spec.providerId;
+  return byRole?.length ? [...new Set([...order, pin])] : [...new Set([pin, ...order])];
+}
+
+/** A pace candidate uses its own row or a wildcard that can run on that provider. */
+export function paceTarget(policy: Policy, legacy: RoleTarget, providerId: string, tier: Tier): RoleTarget | null {
+  const gears = policy.roles[legacy.role]!.gears;
+  const own = Object.hasOwn(gears, providerId) ? gears[providerId] : undefined;
+  const spec = own && (!own.providerId || own.providerId === providerId) ? own : gears["*"];
+  return spec && (!spec.providerId || spec.providerId === providerId)
+    ? targetForSpec(legacy.role, providerId, spec, tier, legacy.budget) : null;
+}
+
+export function gearForRole(target: RoleTarget, catalog: CatalogModel[] | null): Gear | null {
+  return catalog ? resolveGear({ model: target.spec.model, effort: target.effort, serviceTier: target.spec.serviceTier }, catalog) : null;
 }
 
 export interface ResolvedRole extends RoleTarget { gear: Gear | null }
@@ -41,9 +67,7 @@ export interface ResolvedRole extends RoleTarget { gear: Gear | null }
 export function resolveRole(policy: Policy, role: string, parentProviderId: string, tier: Tier, catalogs: ReadonlyMap<string, CatalogModel[]>): ResolvedRole | null {
   const t = roleTarget(policy, role, parentProviderId, tier);
   if (!t) return null;
-  const cat = catalogs.get(t.providerId);
-  const gear = cat ? resolveGear({ model: t.spec.model, effort: t.effort, serviceTier: t.spec.serviceTier }, cat) : null;
-  return { ...t, gear };
+  return { ...t, gear: gearForRole(t, catalogs.get(t.providerId) ?? null) };
 }
 
 /** Provider ids whose model catalogs are needed to resolve these roles. */
@@ -72,6 +96,7 @@ export function formatRouteNote(a: { tier: Tier; score: number | null; signalIds
   const roles = teamRoles(a.policy, a.tier, a.signalIds).map((name) => {
     const r = resolveRole(a.policy, name, a.parentProviderId, a.tier, a.catalogs);
     if (!r) return null;
+    if (paceProviders(a.policy, r).length) return `${name} → provider chosen at spawn (budget ${kfmt(r.budget)})`;
     const where = r.providerId === a.parentProviderId ? "" : ` on ${r.providerId}`;
     return `${name} → ${gearLabel(r.gear, r.spec.model)}${where} (budget ${kfmt(r.budget)})`;
   }).filter((x): x is string => !!x);

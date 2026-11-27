@@ -46,6 +46,7 @@ export const MIGRATIONS: string[] = [
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, days INTEGER NOT NULL, min_samples INTEGER NOT NULL, turns INTEGER NOT NULL,
   with_outcome INTEGER NOT NULL, proposals INTEGER NOT NULL, weak INTEGER NOT NULL, applied INTEGER NOT NULL,
   policy_rev_before TEXT, policy_rev_after TEXT, duration_ms INTEGER, summary TEXT NOT NULL DEFAULT '{}')`,
+  `ALTER TABLE runs ADD COLUMN pace_decision TEXT`,
 ];
 
 export interface CalibrationRow {
@@ -57,9 +58,10 @@ export type RunStatus = "running" | "done" | "nudged" | "stopped" | "failed";
 export interface RunRow {
   id: number; parent_thread_id: string; child_thread_id: string; role: string; tier: string; provider: string;
   model: string | null; effort: string | null; budget: number; spent: number; status: RunStatus; started_at: number; ended_at: number | null;
-  over_budget: number; model_label: string | null;
+  over_budget: number; model_label: string | null; pace_decision: string | null;
 }
-export type NewRun = Omit<RunRow, "id" | "spent" | "status" | "ended_at" | "over_budget" | "model_label"> & { model_label?: string | null };
+export type NewRun = Omit<RunRow, "id" | "spent" | "status" | "ended_at" | "over_budget" | "model_label" | "pace_decision">
+  & Partial<Pick<RunRow, "model_label" | "pace_decision">>;
 
 export interface DecisionRow {
   id: number; at: number; thread_id: string; project_id: string | null; provider_id: string; initiator: string; attempt: string;
@@ -169,7 +171,9 @@ export class Store {
   }
 
   insertRun(r: NewRun): number {
-    return Number(this.db.prepare(`INSERT INTO runs (parent_thread_id, child_thread_id, role, tier, provider, model, model_label, effort, budget, started_at) VALUES (@parent_thread_id,@child_thread_id,@role,@tier,@provider,@model,@model_label,@effort,@budget,@started_at)`).run({ model_label: null, ...r }).lastInsertRowid);
+    return Number(this.db.prepare(`INSERT INTO runs (parent_thread_id, child_thread_id, role, tier, provider, model, model_label, effort, budget, started_at, pace_decision)
+      VALUES (@parent_thread_id,@child_thread_id,@role,@tier,@provider,@model,@model_label,@effort,@budget,@started_at,@pace_decision)`)
+      .run({ model_label: null, pace_decision: null, ...r }).lastInsertRowid);
   }
   runForChild(childThreadId: string): RunRow | undefined {
     return this.db.prepare(`SELECT * FROM runs WHERE child_thread_id=?`).get(childThreadId) as RunRow | undefined;

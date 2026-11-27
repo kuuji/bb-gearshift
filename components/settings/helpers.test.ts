@@ -14,6 +14,13 @@ const defaults = {
 };
 
 describe("path edits", () => {
+  it("keeps the required pace role map when clearing its last preference", () => {
+    const base = { subagentPace: { roles: {} } };
+    const path = ["subagentPace", "roles", "review"];
+    const draft = setAt(base, path, ["codex"]);
+    expect(delAt(draft, path)).toEqual(base);
+    expect(revertAt(base, draft, path)).toEqual(base);
+  });
   it("sets and deletes immutably", () => {
     const next = setAt(defaults, ["gears", "codex", "small", "model"], "m");
     expect(getAt(next, ["gears", "codex", "small", "model"])).toBe("m");
