@@ -521,11 +521,12 @@ describe("pace-aware sub-agent routing", () => {
 
   async function paceSetup(options: {
     enabled?: boolean; roleOrder?: string[]; pinned?: boolean; claude?: number; codex?: number;
-    failure?: "missing" | "malformed" | "timeout"; unknown?: boolean; incompatibleClaude?: boolean; noCandidateCatalogs?: boolean; delay?: number;
+    failure?: "missing" | "malformed" | "unavailable" | "timeout" | "timeout-once"; unknown?: boolean; incompatibleClaude?: boolean; noCandidateCatalogs?: boolean; delay?: number;
   } = {}) {
     vi.setSystemTime(now);
     const environment = vi.fn(async () => ({ id: "env1", hostId: "right-host" }));
     const discover = vi.fn(async () => [PROVIDER, codex].map((id) => ({ pluginId: `provider-${id}` })));
+    let codexFetches = 0;
     const rpc = vi.fn(async ({ method, pluginId, input }: UsageCall): Promise<unknown> => {
       const provider = pluginId.replace(/^provider-/, "");
       if (method === listMethod) {
@@ -535,8 +536,12 @@ describe("pace-aware sub-agent routing", () => {
         ] };
       }
       if (method !== getMethod) throw new Error(`Unexpected usage method ${method}`);
-      if (options.failure === "timeout" && provider === codex) return new Promise(() => {});
-      if (options.failure === "malformed" && provider === codex) return { observedAt: "invalid" };
+      if (provider === codex) {
+        codexFetches++;
+        if (options.failure === "timeout" || (options.failure === "timeout-once" && codexFetches === 1)) return new Promise(() => {});
+        if (options.failure === "unavailable") return { observedAt: now, usage: { status: "unavailable" } };
+        if (options.failure === "malformed") return { observedAt: "invalid" };
+      }
       if (options.delay) await new Promise((resolve) => setTimeout(resolve, options.delay));
       if (input.resourceId !== resource(provider, "right-host").id) throw new Error("Wrong host");
       return measurement(provider === codex ? options.codex ?? 20 : options.claude ?? 20, options.unknown);
@@ -609,15 +614,30 @@ describe("pace-aware sub-agent routing", () => {
     expect(await disabled.overview()).toMatchObject([{ providerId: codex, paceDecision: null }]);
   });
 
-  it.each(["missing", "malformed", "timeout"] as const)("retains the exact legacy pin when usage is %s", async (failure) => {
+  it.each(["missing", "malformed", "unavailable", "timeout"] as const)("retains the exact legacy pin when usage is %s on both attempts", async (failure) => {
     const legacy = await paceSetup({ pinned: true });
     await legacy.tool();
     const failing = await paceSetup({ enabled: true, pinned: true, failure, claude: 20, roleOrder: [PROVIDER] });
     const spawn = failing.tool();
     await vi.advanceTimersByTimeAsync(2000);
     await spawn;
+    expect(failing.discover).toHaveBeenCalledTimes(2);
+    expect(failing.rpc.mock.calls.filter(([call]) => call.pluginId === "provider-codex" && call.method === getMethod))
+      .toHaveLength(failure === "missing" ? 0 : 2);
     expect(JSON.stringify(failing.spawn.mock.calls)).toBe(JSON.stringify(legacy.spawn.mock.calls));
     expect(await failing.overview()).toMatchObject([{ providerId: codex, paceDecision: { selectedProvider: codex, reason: "usage-unavailable" } }]);
+  });
+
+  it("records a real pace decision when a timed-out provider succeeds on retry", async () => {
+    const s = await paceSetup({ enabled: true, pinned: true, failure: "timeout-once", roleOrder: [PROVIDER] });
+    const spawn = s.cli("spawn");
+    await vi.advanceTimersByTimeAsync(750);
+    expect(await spawn).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("comfortably under pace") });
+    expect(await s.overview()).toMatchObject([{ providerId: PROVIDER, paceDecision: { selectedProvider: PROVIDER, reason: "comfortably-under-pace" } }]);
+    const fetches = (pluginId: string) => s.rpc.mock.calls.filter(([call]) => call.pluginId === pluginId && call.method === getMethod);
+    expect(fetches("provider-codex")).toHaveLength(2);
+    expect(fetches("provider-codex")[0]?.[0].signal?.aborted).toBe(true);
+    expect(fetches(`provider-${PROVIDER}`)).toHaveLength(1);
   });
 
   it("skips an over-pace favorite, uses the reused environment and shares a decision across explain, CLI and tool", async () => {

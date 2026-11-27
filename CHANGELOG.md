@@ -6,6 +6,10 @@ All notable changes to Gearshift are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry a timed-out or unavailable provider usage lookup once before using the original sub-agent route.
+
 ### Added
 
 - Opt-in subscription pace routing for sub-agents. Set default and per-role provider preferences in Teams or through `bb gearshift policy`. Preview a role with `bb gearshift explain --role <role> --thread <id>` and see pace decisions in Recent runs.

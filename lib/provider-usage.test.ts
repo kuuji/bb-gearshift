@@ -139,27 +139,56 @@ describe("createUsageReader", () => {
     expect(discover).toHaveBeenCalledTimes(2);
   });
 
-  it("bounds the whole lookup, aborts its RPC, and allows a retry", async () => {
+  it("shares the retry and aborts both attempts within two seconds", async () => {
     vi.useFakeTimers();
     const { read, rpc } = setup();
-    let fetchSignal: AbortSignal | undefined;
+    const fetchSignals: AbortSignal[] = [];
     rpc.mockImplementation(async ({ pluginId, method, signal }) => {
       if (method === LIST) {
         await new Promise((resolve) => setTimeout(resolve, 500));
         return inventories[pluginId];
       }
-      fetchSignal = signal;
+      fetchSignals.push(signal);
       return new Promise(() => {});
     });
 
     const pending = read("environment", ["codex"]);
     await vi.advanceTimersByTimeAsync(500);
-    expect(fetchSignal?.aborted).toBe(false);
+    expect(fetchSignals[0]?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(250);
+    expect(fetchSignals[0]?.aborted).toBe(true);
+    const overlapping = read("environment", ["codex"]);
+    await vi.advanceTimersByTimeAsync(1249);
+    expect(fetchSignals[1]?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     expect(await pending).toBeNull();
-    expect(fetchSignal?.aborted).toBe(true);
+    expect(await overlapping).toBeNull();
+    expect(fetchSignals).toHaveLength(2);
+    expect(fetchSignals[1]?.aborted).toBe(true);
 
     rpc.mockImplementation(async ({ pluginId, method }) => method === LIST ? inventories[pluginId] : measurement);
     expect((await read("environment", ["codex"]))?.has("codex")).toBe(true);
+  });
+
+  it("retries inventory discovery after a timed-out inventory request", async () => {
+    vi.useFakeTimers();
+    const { read, environment } = setup();
+    environment.mockImplementationOnce(async () => new Promise(() => {}));
+    const pending = read("environment", ["codex"]);
+    await vi.advanceTimersByTimeAsync(750);
+    expect((await pending)?.has("codex")).toBe(true);
+    expect(environment).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers from an unavailable measurement on the first attempt", async () => {
+    const { read, rpc } = setup();
+    let fetches = 0;
+    rpc.mockImplementation(async ({ pluginId, method }) => {
+      if (method === LIST) return inventories[pluginId];
+      fetches++;
+      return fetches === 1 ? { ...measurement, usage: { status: "unavailable" } } : measurement;
+    });
+    expect((await read("environment", ["codex"]))?.has("codex")).toBe(true);
+    expect(fetches).toBe(2);
   });
 });

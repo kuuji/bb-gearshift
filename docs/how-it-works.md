@@ -98,7 +98,9 @@ The agent calls `gearshift_spawn` with a `role`, a `prompt` and an optional `tit
 ### How Gearshift reads subscription pace
 
 At spawn time, Gearshift reads usage snapshots from BB's provider usage RPCs for the reused
-environment's host. The lookup is bounded and requests `refresh: false`. Gearshift calculates
+environment's host with `refresh: false`. Each provider gets 750 ms for the first lookup and
+one retry of up to 1,250 ms if usage is unavailable. Providers are read in parallel, so usage
+lookup adds at most two seconds before the original route can take over. Gearshift calculates
 elapsed time for five-hour and weekly windows from their reset time and fixed duration, using
 the snapshot's observation time. Expired windows, missing resets, unsupported window kinds and
 stale snapshots give unknown pace. The lead's message-dispatch hook does not wait for usage data.

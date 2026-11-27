@@ -5,7 +5,8 @@ import type { PaceSnapshot } from "./pace";
 
 const LIST_RESOURCES = "provider-usage.v1.listResources";
 const GET_RESOURCE = "provider-usage.v1.getResource";
-const LOOKUP_TIMEOUT_MS = 750;
+const FIRST_LOOKUP_TIMEOUT_MS = 750;
+const RETRY_LOOKUP_TIMEOUT_MS = 1250;
 const NATIVE_PUBLISHERS = new Map([
   ["claude-code", "provider-claude-code"],
   ["codex", "provider-codex"],
@@ -52,10 +53,10 @@ function coalesce<T>(pending: Map<string, Promise<T>>, key: string, start: () =>
   return promise;
 }
 
-async function timeboxed<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
+async function timeboxed<T>(timeoutMs: number, read: (signal: AbortSignal) => Promise<T>): Promise<T | null> {
   const controller = new AbortController();
   try {
-    return await bounded(Promise.resolve().then(() => read(controller.signal)), LOOKUP_TIMEOUT_MS, null);
+    return await bounded(Promise.resolve().then(() => read(controller.signal)), timeoutMs, null);
   } finally {
     controller.abort();
   }
@@ -67,8 +68,10 @@ export function createUsageReader(
   const pendingInventories = new Map<string, Promise<EnvironmentInventory | null>>();
   const pendingSnapshots = new Map<string, Promise<PaceSnapshot | null>>();
 
-  function readInventories(environmentId: string) {
-    return coalesce(pendingInventories, environmentId, () => timeboxed(async (signal) => {
+  function readInventories(environmentId: string, timeoutMs: number) {
+    // The retry must not join an inventory request still settling from the first attempt.
+    const key = JSON.stringify([environmentId, timeoutMs]);
+    return coalesce(pendingInventories, key, () => timeboxed(timeoutMs, async (signal) => {
       const [rawEnvironment, rawSources] = await Promise.all([
         sdk.environments.get({ environmentId, signal }),
         sdk.plugins.experimental_discoverRpc({ method: LIST_RESOURCES, signal }),
@@ -90,8 +93,8 @@ export function createUsageReader(
 
   function readSnapshot(environmentId: string, providerId: string) {
     const key = JSON.stringify([environmentId, providerId]);
-    return coalesce(pendingSnapshots, key, () => timeboxed(async (signal) => {
-      const inventory = await readInventories(environmentId);
+    const attempt = (timeoutMs: number) => timeboxed(timeoutMs, async (signal) => {
+      const inventory = await readInventories(environmentId, timeoutMs);
       if (!inventory) return null;
       const nativePublisher = NATIVE_PUBLISHERS.get(providerId);
       // The pool can supply Claude/Codex credentials even with no subscription resources to list.
@@ -118,7 +121,10 @@ export function createUsageReader(
           kind, usedPercent, resetsAt: resetsAt == null ? null : Date.parse(resetsAt),
         })),
       };
-    }));
+    });
+    return coalesce(pendingSnapshots, key, async () =>
+      await attempt(FIRST_LOOKUP_TIMEOUT_MS) ?? attempt(RETRY_LOOKUP_TIMEOUT_MS),
+    );
   }
 
   return async (environmentId, providers) => {
